@@ -1,0 +1,5 @@
+libkdmod_preload.so
+mods/
+mods.cfg
+__pycache__/
+*.py[cod]

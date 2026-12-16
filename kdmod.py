@@ -2,8 +2,9 @@
 """Killdozer Simulator generic multi-mod sideload manager and overlay composer.
 
 This tool composes one or more *.kdp overlay mods onto the pristine game PCK
-without modifying the installed game. It is standard-library only so it can be
-shipped alongside the native LD_PRELOAD shim.
+without modifying the installed game. It is standard-library only. On Linux it
+launches through the native LD_PRELOAD shim; on Windows it builds a merged PCK
+and runs the game from a hardlinked staging directory in the user cache.
 
 Commands:
   launch    compose the enabled mods and launch the game through the shim
@@ -37,6 +38,7 @@ import os
 import re
 import shutil
 import struct
+import subprocess
 import sys
 import warnings
 import zlib
@@ -912,16 +914,262 @@ def default_cache_dir() -> str:
         v = os.environ.get(env)
         if v:
             return os.path.abspath(os.path.expanduser(v))
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA") or os.path.join(
+            os.path.expanduser("~"), "AppData", "Local"
+        )
+        return os.path.join(os.path.abspath(base), "killdozer-mods")
     xdg = os.environ.get("XDG_CACHE_HOME")
     base = xdg if xdg else os.path.expanduser("~/.cache")
     return os.path.join(base, "killdozer-mods")
 
 
+GAME_FOLDER_NAME = "KILLDOZER SIMULATOR"
+
+
+def _steam_game_candidates(steam_root: str) -> list[str]:
+    roots = [steam_root]
+    vdf = os.path.join(steam_root, "steamapps", "libraryfolders.vdf")
+    try:
+        with open(vdf, "r", encoding="utf-8", errors="ignore") as f:
+            text = f.read()
+    except OSError:
+        text = ""
+    for m in re.finditer(r'"path"\s+"([^"]+)"', text):
+        p = m.group(1).replace("\\\\", "\\")
+        if p not in roots:
+            roots.append(p)
+    out: list[str] = []
+    for root in roots:
+        game = os.path.join(root, "steamapps", "common", GAME_FOLDER_NAME)
+        if game not in out:
+            out.append(game)
+    return out
+
+
+def _windows_game_dirs() -> list[str]:
+    out: list[str] = []
+
+    def add_all(dirs: list[str]) -> None:
+        for d in dirs:
+            if d not in out:
+                out.append(d)
+
+    try:
+        import winreg  # type: ignore[import-not-found]
+        views = [0]
+        for name in ("KEY_WOW64_32KEY", "KEY_WOW64_64KEY"):
+            val = getattr(winreg, name, 0)
+            if val and val not in views:
+                views.append(val)
+        for view in views:
+            try:
+                with winreg.OpenKey(
+                    winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam", 0,
+                    winreg.KEY_READ | view,
+                ) as key:
+                    steam_path = winreg.QueryValueEx(key, "SteamPath")[0]
+                if steam_path:
+                    add_all(_steam_game_candidates(os.path.normpath(steam_path)))
+            except OSError:
+                continue
+    except ImportError:
+        pass
+    for key in ("ProgramFiles(x86)", "ProgramFiles"):
+        base = os.environ.get(key)
+        if base:
+            add_all(_steam_game_candidates(os.path.join(base, "Steam")))
+    return out
+
+
 def default_game_dir() -> str:
-    return os.environ.get(
-        "KILLDOZER_GAME_DIR",
-        os.path.expanduser("~/.local/share/Steam/steamapps/common/KILLDOZER SIMULATOR"),
+    env = os.environ.get("KILLDOZER_GAME_DIR")
+    if env:
+        return os.path.abspath(os.path.expanduser(env))
+    if os.name == "nt":
+        candidates = _windows_game_dirs()
+        for cand in candidates:
+            if os.path.isdir(cand):
+                return cand
+        if candidates:
+            return candidates[0]
+        base = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+        return os.path.join(base, "Steam", "steamapps", "common", GAME_FOLDER_NAME)
+    return os.path.expanduser("~/.local/share/Steam/steamapps/common/KILLDOZER SIMULATOR")
+
+
+def default_game_bin(game_dir: str) -> str:
+    if os.name == "nt":
+        preferred = os.path.join(game_dir, "killdozer_simulator.exe")
+        if os.path.isfile(preferred):
+            return preferred
+        try:
+            for fn in os.listdir(game_dir):
+                low = fn.lower()
+                if low.startswith("killdozer_simulator") and low.endswith(".exe"):
+                    return os.path.join(game_dir, fn)
+        except OSError:
+            pass
+        return preferred
+    return os.path.join(game_dir, "killdozer_simulator.x86_64")
+
+
+def take_steam_game_arg(game_args: list[str]) -> tuple[str | None, list[str]]:
+    if game_args:
+        first = str(game_args[0]).strip('"')
+        base = os.path.basename(first).lower()
+        if base.startswith("killdozer_simulator") and os.path.isfile(first):
+            return os.path.abspath(first), game_args[1:]
+    return None, game_args
+
+
+def merged_pck_path(cache_dir: str, overlay: Overlay) -> str:
+    return os.path.join(
+        cache_dir, f"merged-{overlay.orig_crc32:08x}-{overlay.pack_id:016x}.pck"
     )
+
+
+def _write_zeros(out, count: int) -> None:
+    block = b"\0" * (1 << 20)
+    while count > 0:
+        n = min(count, len(block))
+        out.write(block[:n])
+        count -= n
+
+
+def build_merged_pck(
+    orig_pck: str,
+    overlay_path: str,
+    out_path: str,
+    overlay: Overlay | None = None,
+) -> str:
+    ov = overlay if overlay is not None else Overlay(overlay_path)
+    orig_size = os.path.getsize(orig_pck)
+    if orig_size != ov.orig_size:
+        raise ValueError(
+            f"original PCK size mismatch ({orig_size} != {ov.orig_size})"
+        )
+    orig_crc = compute_crc32_file(orig_pck)
+    if orig_crc != ov.orig_crc32:
+        raise ValueError(
+            f"original PCK CRC mismatch ({orig_crc:08x} != {ov.orig_crc32:08x})"
+        )
+    gap = ov.file_base - len(ov.prefix) - len(ov.dir_blob)
+    if gap < 0:
+        raise ValueError("overlay file_base is before directory end")
+    expected_size = ov.orig_size + ov.tail_len
+    out_abs = os.path.abspath(out_path)
+    os.makedirs(os.path.dirname(out_abs), exist_ok=True)
+    tmp = out_abs + f".tmp.{os.getpid()}"
+    try:
+        with open(tmp, "wb") as dst, open(orig_pck, "rb") as src:
+            dst.write(ov.prefix)
+            dst.write(ov.dir_blob)
+            _write_zeros(dst, gap)
+            src.seek(ov.file_base)
+            left = orig_size - ov.file_base
+            while left > 0:
+                chunk = src.read(min(left, 1 << 20))
+                if not chunk:
+                    raise ValueError("original PCK ended early while building merged PCK")
+                dst.write(chunk)
+                left -= len(chunk)
+            dst.write(ov.tail)
+        if os.path.getsize(tmp) != expected_size:
+            raise ValueError(
+                f"merged PCK size mismatch ({os.path.getsize(tmp)} != {expected_size})"
+            )
+        os.replace(tmp, out_abs)
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+        raise
+    return out_abs
+
+
+def _stage_dir_for(cache_dir: str, game_dir: str, overlay: Overlay) -> str:
+    tag = hashlib.sha1(os.path.abspath(game_dir).lower().encode("utf-8")).hexdigest()[:8]
+    return os.path.join(
+        cache_dir,
+        f"stage-{overlay.orig_crc32:08x}-{overlay.pack_id:016x}-{tag}",
+    )
+
+
+def _link_or_copy(src: str, dst: str) -> None:
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
+def _file_matches(src: str, dst: str) -> bool:
+    try:
+        if not os.path.isfile(dst):
+            return False
+        if os.path.samefile(src, dst):
+            return True
+        return (
+            os.path.getsize(src) == os.path.getsize(dst)
+            and os.path.getmtime(src) == os.path.getmtime(dst)
+        )
+    except OSError:
+        return False
+
+
+def _stage_game_dir(game_dir: str, stage_dir: str, merged_pck: str) -> None:
+    os.makedirs(stage_dir, exist_ok=True)
+    for root, _dirs, files in os.walk(game_dir):
+        rel = os.path.relpath(root, game_dir)
+        dst_root = stage_dir if rel == "." else os.path.join(stage_dir, rel)
+        os.makedirs(dst_root, exist_ok=True)
+        for fn in files:
+            if rel == "." and fn.lower() == "killdozer_simulator.pck":
+                continue
+            src = os.path.join(root, fn)
+            dst = os.path.join(dst_root, fn)
+            if _file_matches(src, dst):
+                continue
+            if os.path.lexists(dst):
+                try:
+                    os.remove(dst)
+                except OSError:
+                    pass
+            _link_or_copy(src, dst)
+    pck_dst = os.path.join(stage_dir, "killdozer_simulator.pck")
+    if os.path.lexists(pck_dst):
+        try:
+            if (
+                os.path.samefile(merged_pck, pck_dst)
+                and os.path.getsize(pck_dst) == os.path.getsize(merged_pck)
+            ):
+                return
+        except OSError:
+            pass
+        try:
+            os.remove(pck_dst)
+        except OSError:
+            pass
+    _link_or_copy(merged_pck, pck_dst)
+
+
+def _run_game(
+    game_bin: str,
+    game_args: list[str],
+    env: dict[str, str],
+    cwd: str | None = None,
+) -> int:
+    run_cwd = cwd or os.path.dirname(game_bin)
+    if os.name == "nt":
+        try:
+            return subprocess.call([game_bin] + list(game_args), cwd=run_cwd, env=env)
+        except OSError as e:
+            raise SystemExit(f"[kdmod] failed to launch {game_bin}: {e}")
+    os.chdir(run_cwd)
+    os.execvpe(game_bin, [game_bin] + list(game_args), env)
+    return 0
 
 
 def mod_id_from_name(name: str) -> str:
@@ -1179,11 +1427,19 @@ def cmd_compose(args, root: str, mods_dir: str, config_path: str, cache_dir: str
 
 
 def cmd_launch(args, root: str, mods_dir: str, config_path: str, cache_dir: str, game_dir: str) -> int:
-    game_bin = args.game_bin or os.environ.get("KILLDOZER_BIN") or os.path.join(
-        game_dir, "killdozer_simulator.x86_64"
+    game_args = list(args.game_args)
+    steam_bin, game_args = take_steam_game_arg(game_args)
+    game_bin = (
+        steam_bin
+        or args.game_bin
+        or os.environ.get("KILLDOZER_BIN")
+        or default_game_bin(game_dir)
     )
-    game_bin = os.path.abspath(game_bin)
-    if not os.path.isfile(game_bin) or not os.access(game_bin, os.X_OK):
+    game_bin = os.path.abspath(os.path.expanduser(str(game_bin).strip('"')))
+    executable_ok = os.path.isfile(game_bin) and (
+        os.name == "nt" or os.access(game_bin, os.X_OK)
+    )
+    if not executable_ok:
         raise SystemExit(
             f"[kdmod] game executable not found or not executable: {game_bin}\n"
             "Set KILLDOZER_GAME_DIR or KILLDOZER_BIN to your install."
@@ -1194,12 +1450,29 @@ def cmd_launch(args, root: str, mods_dir: str, config_path: str, cache_dir: str,
     if not mods:
         if args.verbose:
             print("[kdmod] no mods enabled; launching unmodified game", file=sys.stderr)
-        os.chdir(os.path.dirname(game_bin))
-        os.execvpe(game_bin, [game_bin] + list(args.game_args), env)
+        return _run_game(game_bin, game_args, env)
     orig_pck = _orig_pck_for(args, game_dir)
     out_path, report, hit = compose_cached(mods, orig_pck, cache_dir, force=args.force)
     if args.verbose or os.environ.get("KDMOD_VERBOSE"):
         print_report(report, hit, sys.stderr)
+    if os.name == "nt":
+        try:
+            ov = Overlay(out_path)
+            merged = merged_pck_path(cache_dir, ov)
+            expected = ov.orig_size + ov.tail_len
+            if not (os.path.isfile(merged) and os.path.getsize(merged) == expected):
+                build_merged_pck(orig_pck, out_path, merged, overlay=ov)
+            stage_dir = _stage_dir_for(cache_dir, game_dir, ov)
+            _stage_game_dir(game_dir, stage_dir, merged)
+            stage_bin = os.path.join(stage_dir, os.path.basename(game_bin))
+            if not os.path.isfile(stage_bin):
+                raise ValueError(f"staged game executable missing: {stage_bin}")
+            if args.verbose:
+                print(f"[kdmod] Windows staged launch: {stage_bin}", file=sys.stderr)
+            return _run_game(stage_bin, game_args, env, cwd=stage_dir)
+        except Exception as e:
+            print(f"[kdmod] {e}; launching unmodified game", file=sys.stderr)
+            return _run_game(game_bin, game_args, env)
     lib = (
         args.loader_lib
         or os.environ.get("KDMOD_PRELOAD_LIB")
@@ -1217,9 +1490,7 @@ def cmd_launch(args, root: str, mods_dir: str, config_path: str, cache_dir: str,
     env["KD_MOD_CACHE_DIR"] = os.path.abspath(cache_dir)
     if args.verbose and "KD_MOD_DEBUG" not in env:
         env["KD_MOD_DEBUG"] = "1"
-    os.chdir(os.path.dirname(game_bin))
-    os.execvpe(game_bin, [game_bin] + list(args.game_args), env)
-    return 0  # unreachable
+    return _run_game(game_bin, game_args, env)
 
 
 def build_parser() -> argparse.ArgumentParser:
